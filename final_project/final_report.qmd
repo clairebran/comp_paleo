@@ -1,0 +1,215 @@
+---
+title: "Paranthropus and Homo Co-occurrence in the Plio-Pleistocene Fossil Record"
+author: "Claire Brandes"
+date: today
+format:
+  html:
+    toc: true
+    number-sections: true
+    code-fold: true
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  freeze: auto
+---
+
+# Project overview
+
+**Question.** In which stratigraphic units do *Paranthropus* and *Homo* occur together, which taxa are involved, and how confident can we be in those co-occurrences? Co-occurrence hinges on differences in habitat preferences and diet between these taxa, though the specifics of this niche partitioning remain unclear. The point of this database is to compile records of where these genera actually co-exist in the fossil record, and eventually add paleoecological data for these times and localities.
+
+**Data.** Two sources were combined. The first is the OTB fossils dataset (Marchal et al., 2025), filtered to stratigraphic units where both genera occur. The second is a hand-curated spreadsheet of occurrences at Swartkrans, Drimolen, Kromdraai, Olduvai Gorge and Konso, each tied to a publication. Each record is a taxon reported at a stratigraphic unit (site, formation, member, bed); ages are in Ma.
+
+```{python}
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+from matplotlib.colors import ListedColormap
+from scipy.stats import fisher_exact, binomtest
+from IPython.display import Markdown
+from sqlalchemy import create_engine
+from config import DSN   # credentials stay in config.py
+
+engine = create_engine(DSN)
+counts = pd.read_sql("""
+    SELECT (SELECT COUNT(*) FROM localities)            AS n_loc,
+           (SELECT COUNT(*) FROM hominin_occurrences)   AS n_occ,
+           (SELECT COUNT(*) FROM publications)          AS n_pub,
+           (SELECT COUNT(DISTINCT site) FROM localities) AS n_sites
+""", engine).iloc[0]
+n_loc, n_occ, n_pub, n_sites = (int(x) for x in counts)
+```
+
+The database holds `{python} n_occ` occurrence records from `{python} n_loc` stratigraphic units at `{python} n_sites` sites, drawn from `{python} n_pub` publications.
+
+# A shell script
+
+`scripts/build_db.sh` rebuilds the whole database from `sql/schema.sql` and three CSV files.
+
+```{python}
+#| echo: false
+#| output: asis
+print("```bash\n" + open("scripts/build_db.sh").read() + "\n```")
+```
+
+It is run from the repository root:
+
+```bash
+bash scripts/build_db.sh
+```
+
+This code deletes the old database first so that every run is a clean rebuild. The CSV files write missing values as empty strings, which would otherwise be stored as text and break the unique index. Therefore this code loads through staging tables and uses `NULLIF`. This was automated because the data were corrected several times, and each fix was one command.
+
+# Database design
+
+```{mermaid}
+erDiagram
+    PUBLICATIONS ||--o{ HOMININ_OCCURRENCES : "reports"
+    PUBLICATIONS ||--o{ PROXIES : "reports"
+    LOCALITIES   ||--o{ HOMININ_OCCURRENCES : "contains"
+    LOCALITIES   ||--o{ PROXIES : "contains"
+    PUBLICATIONS {
+        int publication_id PK
+        text citation
+        int year
+        text doi
+    }
+    LOCALITIES {
+        int locality_id PK
+        text site
+        text formation
+        text member
+        text bed
+        real oldest_age_ma
+        real youngest_age_ma
+    }
+    HOMININ_OCCURRENCES {
+        int occurrence_id PK
+        text scientific_name
+        text qualifier
+        int locality_id FK
+        int publication_id FK
+    }
+    PROXIES {
+        int proxy_id PK
+        text type
+        int locality_id FK
+        int publication_id FK
+    }
+```
+
+```{python}
+#| echo: false
+#| output: asis
+print("```sql\n" + open("sql/schema.sql").read() + "\n```")
+```
+
+The database is designed so there is one row per stratigraphic unit in localities, occurrences and proxies connect only through the locality they share, publications are a separate table (so every record can be traced to its source), and the qualifier (cf./aff.) is stored apart from the taxon name (so uncertain identifications can be kept or excluded). The paleoecological proxies table is currently unpopulated and represents the next step in the development of this database.
+
+# Importing data into Python
+
+```{python}
+query = """
+    SELECT o.occurrence_id, o.locality_id, o.scientific_name, o.qualifier,
+           l.country, l.site, l.formation, l.member, l.bed,
+           l.oldest_age_ma, l.youngest_age_ma, p.citation
+    FROM hominin_occurrences o
+    JOIN localities   l ON l.locality_id    = o.locality_id
+    JOIN publications p ON p.publication_id = o.publication_id
+"""
+df = pd.read_sql(query, engine)
+df.head()
+```
+
+# Analysis
+
+```{python}
+#| label: setup-units
+df["region"] = np.where(df.country == "South Africa", "Southern Africa", "East Africa")
+
+# One row per stratigraphic unit
+units = (df[["locality_id", "country", "site", "member", "bed",
+             "oldest_age_ma", "youngest_age_ma", "region"]]
+         .drop_duplicates("locality_id").copy())
+units["label"] = (units[["site", "member", "bed"]].fillna("")
+                  .agg(" ".join, axis=1).str.replace(r"\s+", " ", regex=True).str.strip())
+
+dated = units.dropna(subset=["oldest_age_ma", "youngest_age_ma"]).sort_values("oldest_age_ma")
+n_units, n_dated = len(units), len(dated)
+n_undated = n_units - n_dated
+```
+
+## Age ranges
+
+```{python}
+#| label: fig-ranges
+#| fig-cap: "Age ranges (Ma) of the stratigraphic units where Paranthropus and Homo co-occur, coloured by region."
+colors = {"East Africa": "#d95f02", "Southern Africa": "#1b9e77"}
+fig, ax = plt.subplots(figsize=(7, 0.3 * n_dated + 1.5))
+for i, (_, r) in enumerate(dated.iterrows()):
+    ax.hlines(i, r.youngest_age_ma, r.oldest_age_ma, color=colors[r.region], linewidth=5)
+ax.set_yticks(range(n_dated))
+ax.set_yticklabels(dated.label, fontsize=7)
+ax.set_xlabel("Age (Ma)")
+ax.invert_xaxis()
+ax.legend(handles=[mpatches.Patch(color=c, label=k) for k, c in colors.items()],
+          loc="lower left", fontsize=8)
+plt.tight_layout()
+plt.show()
+```
+
+@fig-ranges shows the `{python} n_dated` of `{python} n_units` units that have age data; the other `{python} n_undated` are omitted. The figure shows that *Paranthropus* and *Homo* co-existed at various sites between ~3.0 Ma and ~1.0 Ma. Most co-occurrences are from East Africa, but South Africa represents sites of co-existence as well.
+
+## Which taxa occur where
+
+```{python}
+#| label: fig-heatmap
+#| fig-cap: "Presence and absence of each taxon in each stratigraphic unit. Dark cells are unqualified identifications; light blue cells are recorded only with a cf. or aff. qualifier."
+occ = df[["locality_id", "scientific_name", "qualifier"]].copy()
+occ["status"] = np.where(occ.qualifier.isna(), 2, 1)       # 2 = unqualified, 1 = cf./aff.
+cell = (occ.groupby(["locality_id", "scientific_name"]).status.max()
+           .unstack(fill_value=0))
+cell = cell[sorted(cell.columns, key=lambda s: (not s.startswith("Paranthropus"), s))]
+
+order = units.sort_values(["region", "label"])
+cell = cell.loc[order.locality_id]
+labels = order.set_index("locality_id").label.loc[cell.index]
+
+cmap = ListedColormap(["#f0f0f0", "#9ecae1", "#08519c"])
+fig, ax = plt.subplots(figsize=(7, 0.3 * len(cell) + 2.5))
+ax.imshow(cell.values, cmap=cmap, vmin=0, vmax=2, aspect="auto")
+ax.set_xticks(range(cell.shape[1]))
+ax.set_xticklabels(cell.columns, rotation=60, ha="right", fontsize=7)
+ax.set_yticks(range(len(cell)))
+ax.set_yticklabels(labels, fontsize=7)
+ax.set_xticks(np.arange(-.5, cell.shape[1]), minor=True)
+ax.set_yticks(np.arange(-.5, len(cell)), minor=True)
+ax.grid(which="minor", color="white", linewidth=1)
+ax.tick_params(which="minor", length=0)
+ax.legend(handles=[mpatches.Patch(color="#08519c", label="Unqualified"),
+                   mpatches.Patch(color="#9ecae1", label="cf. / aff."),
+                   mpatches.Patch(color="#f0f0f0", label="Absent")],
+          loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
+plt.tight_layout()
+plt.show()
+```
+
+@fig-heatmap shows which taxa were recorded in each unit, and @tbl-pairs counts each *Homo*-*Paranthropus* pairing and lists where it occurs.
+
+```{python}
+#| label: tbl-pairs
+#| tbl-cap: "Taxon pairs recorded together in the same stratigraphic unit, with the number of units and the sites where each pair occurs."
+d = df[["locality_id", "site", "scientific_name"]].drop_duplicates()
+homo = d[d.scientific_name.str.startswith("Homo")]
+para = d[d.scientific_name.str.startswith("Paranthropus")]
+merged = homo.merge(para, on=["locality_id", "site"], suffixes=("_homo", "_para"))
+grouped = merged.groupby(["scientific_name_homo", "scientific_name_para"])
+pairs = grouped.agg(n_units=("locality_id", "nunique"), sites=("site", lambda s: "; ".join(sorted(set(s)))))
+pairs = pairs.reset_index()
+pairs = pairs.sort_values(["n_units", "scientific_name_homo"], ascending=[False, True])
+pairs.columns = ["Homo taxon", "Paranthropus taxon", "Units", "Sites"]
+for c in ["Homo taxon", "Paranthropus taxon"]:
+    pairs[c] = pairs[c].str.replace("_", " ")
+Markdown(pairs.to_markdown(index=False))
+```

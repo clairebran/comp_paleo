@@ -1,0 +1,10 @@
+pandas
+sqlalchemy
+matplotlib
+scipy
+numpy
+tabulate
+pyyaml
+nbformat
+nbclient
+ipykernel
